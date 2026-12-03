@@ -1,0 +1,79 @@
+"""Plugin slots. Cloning and dubbing run on Fish Audio once FISH_API_KEY is set."""
+import httpx, os, subprocess, tempfile, asyncio
+from config import FISH_API_KEY, FISH_MODEL
+ENABLED = {"clone": bool(FISH_API_KEY), "dub": bool(FISH_API_KEY), "apk": False, "video": False, "isolate": True}
+
+async def _to_wav(path):
+    """Telegram voice is ogg/opus; convert to wav for the clone reference when ffmpeg exists."""
+    out = tempfile.mktemp(suffix=".wav")
+    try:
+        await asyncio.to_thread(subprocess.run, ["ffmpeg", "-y", "-i", path, "-ar", "44100", "-ac", "1", out],
+                                check=True, capture_output=True, timeout=60)
+        return out
+    except Exception:
+        return path   # send original bytes (opus 48kHz mono is a supported format)
+
+async def fish_tts(text, sample_path=None):
+    """Fish Audio TTS; with sample_path it speaks in that voice (one-shot clone). Returns (ok, bytes|err)."""
+    if not FISH_API_KEY: return False, "no key"
+    import ormsgpack
+    body = {"text": text, "format": "mp3"}
+    if sample_path:
+        body["references"] = [{"audio": open(await _to_wav(sample_path), "rb").read(), "text": ""}]
+    async with httpx.AsyncClient(timeout=180) as c:
+        r = await c.post("https://api.fish.audio/v1/tts",
+            headers={"Authorization": f"Bearer {FISH_API_KEY}", "content-type": "application/msgpack", "model": FISH_MODEL},
+            content=ormsgpack.packb(body))
+    if r.status_code != 200: return False, f"{r.status_code}: {r.text[:150]}"
+    return True, r.content
+
+async def clone_voice(sample_path, text):
+    return await fish_tts(text, sample_path)
+
+async def build_apk(*a, **k): raise NotImplementedError   # needs an Android build worker (SDK/Gradle); no free engine
+async def make_video(*a, **k): raise NotImplementedError  # no free video-gen engine
+
+async def isolate_voice(in_path, high=False):
+    """Free local engine: ffmpeg spectral denoise + voice-band isolation. high = Pro quality chain. Returns (ok, path|err)."""
+    out = tempfile.mktemp(suffix=".mp3")
+    af = ("highpass=f=80,lowpass=f=11000,afftdn=nr=8:nf=-28,anlmdn,equalizer=f=3000:t=q:w=2:g=3,compand=attacks=0.02:decays=0.3:points=-80/-80|-45/-30|-20/-10|0/-3,alimiter=limit=0.9"
+          if high else
+          "highpass=f=120,lowpass=f=8000,afftdn=nr=14:nf=-22,pan=mono|c0=0.5*c0+0.5*c1")
+    try:
+        await asyncio.to_thread(subprocess.run, ["ffmpeg", "-y", "-i", in_path, "-af", af, out], check=True, capture_output=True, timeout=300)
+        return True, out
+    except FileNotFoundError:
+        return False, "ffmpeg missing"
+    except Exception as e:
+        return False, str(e)[:150]
+
+
+async def separate_stems(in_path):
+    """Free local stem separation (ffmpeg mid/side): needs a stereo track. Returns (ok, (vocals_mp3, music_mp3) | err)."""
+    import json as _json
+    try:
+        pr = await asyncio.to_thread(subprocess.run,
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", in_path],
+            check=True, capture_output=True, timeout=30)
+        ch = next((s.get("channels", 1) for s in _json.loads(pr.stdout).get("streams", []) if s.get("codec_type") == "audio"), 1)
+    except FileNotFoundError:
+        return False, "ffmpeg missing"
+    except Exception:
+        ch = 2
+    if ch < 2:
+        return False, "mono"
+    voc = tempfile.mktemp(suffix=".mp3"); mus = tempfile.mktemp(suffix=".mp3")
+    try:
+        # vocals: mid channel, voice band, denoise
+        await asyncio.to_thread(subprocess.run,
+            ["ffmpeg", "-y", "-i", in_path, "-af",
+             "pan=mono|c0=0.5*c0+0.5*c1,highpass=f=180,lowpass=f=9000,afftdn=nr=6:nf=-25", voc],
+            check=True, capture_output=True, timeout=300)
+        # music: out-of-phase stereo (side channel) drops centered vocals
+        await asyncio.to_thread(subprocess.run,
+            ["ffmpeg", "-y", "-i", in_path, "-af",
+             "pan=stereo|c0=c0-c1|c1=c1-c0", mus],
+            check=True, capture_output=True, timeout=300)
+        return True, (voc, mus)
+    except Exception as e:
+        return False, str(e)[:150]
