@@ -1,0 +1,391 @@
+import logging, time, datetime, os, io
+from telegram import Update, InlineKeyboardButton as B, InlineKeyboardMarkup as M, LabeledPrice
+from telegram.ext import (Application, CommandHandler, CallbackQueryHandler, MessageHandler, PreCheckoutQueryHandler, ContextTypes, filters)
+import config as C, db, admin
+from i18n import t, T
+import chat_engine as chat, tts_engine as tts, stt_engine as stt, plugins_engine as plugins
+logging.basicConfig(level=logging.INFO)
+for _n in ("httpx", "httpcore"): logging.getLogger(_n).setLevel(logging.WARNING)   # keep the bot token out of logs
+log = logging.getLogger("probot")
+
+def uname(u): return "@" + u.username if u.username else u.first_name
+
+def owner_ok(uid=None, username=None):
+    """Single owner check used everywhere: numeric id (reliable) or username, case-insensitive."""
+    if C.OWNER_ID and uid and uid == C.OWNER_ID: return True
+    ow = (C.OWNER_USERNAME or "").lstrip("@").lower()
+    if ow and username and str(username).lstrip("@").lower() == ow: return True
+    return False
+
+def admin_ok(eu):
+    return owner_ok(eu.id, eu.username) or db.is_admin(eu.id)
+
+async def edit(q, text, kb=None, parse_mode=None):
+    """Button presses edit the current message; fall back to a new message only if edit fails."""
+    try:
+        return await q.edit_message_text(text, reply_markup=kb, parse_mode=parse_mode)
+    except Exception:
+        return await q.message.reply_text(text, reply_markup=kb, parse_mode=parse_mode)
+
+async def gate(update, ctx, feature=None):
+    """Registers user, enforces ban/expiry/permissions/limits. Returns (user, plan, lang) or None."""
+    eu = update.effective_user
+    u = db.get_user(eu.id, uname(eu))
+    lang = u["lang"]
+    own = owner_ok(eu.id, eu.username)
+    msg = update.effective_message or update.callback_query.message
+    adm = own or db.is_admin(eu.id)
+    if not adm:
+        if db.get_setting("stop", "0") == "1": return None
+        if db.get_setting("maint", "0") == "1":
+            await msg.reply_text("🛠 صيانة، ارجع بعد شوي / Maintenance, back soon."); return None
+        if db.get_setting("pause", "0") == "1":
+            await msg.reply_text(t("paused", lang)); return None
+        if db.get_setting("lock", "0") == "1":
+            await msg.reply_text(t("locked", lang)); return None
+    if u["banned"]: await msg.reply_text(t("banned", lang)); return None
+    plan, _ = db.effective_plan(u)
+    if feature:
+        if plan == "expired" and not own:
+            await msg.reply_text(t("expired", lang)); return None
+        if not own and not db.get_perm(eu.id, feature):
+            await msg.reply_text(t("perm_off", lang)); return None
+        lim = C.LIMITS["pro" if own else plan][feature]
+        if lim is not None and db.used(eu.id, feature) >= lim:
+            await msg.reply_text(t("limit", lang, n=lim)); return None
+    return u, plan, lang
+
+def back_kb(lang): return M([[B(t("btn_back", lang), callback_data="m:home")]])
+
+def menu_kb(lang, owner=False):
+    k = lambda key, cb: B(t(key, lang), callback_data=cb)
+    rows = ([[B("🛠 لوحة التحكم Admin", callback_data="a:home")]] if owner else []) + [[k("btn_chat", "m:chat"), k("btn_tts", "m:tts")],
+              [k("btn_stt", "m:stt"), k("btn_isolate", "m:isolate")],
+              [k("btn_clone", "m:clone"), k("btn_dub", "m:dub")],
+              [k("btn_code", "m:code"), k("btn_apk", "m:apk")],
+              [k("btn_video", "m:video"), k("btn_plans", "m:plans")],
+              [k("btn_gift", "m:gift"), k("btn_acct", "m:acct")],
+              [k("btn_about", "m:about"), k("btn_lang", "m:lang")]]
+    for i, cb in enumerate(db.get_buttons()):
+        if cb["kind"] == "url": rows.append([B(cb["label"], url=cb["value"])])
+        else: rows.append([B(cb["label"], callback_data=f"cb:{i}")])
+    return M(rows)
+
+def left_text(u, plan, lang):
+    _, exp = db.effective_plan(u)
+    if not exp: return ""
+    return t("left", lang, d=datetime.datetime.utcfromtimestamp(exp).strftime("%Y-%m-%d %H:%M UTC"))
+
+def uname_from_row(u): return u["username"] or str(u["id"])
+
+async def show_menu(msg, u, lang, edit_msg=False):
+    plan, _ = db.effective_plan(u)
+    own = owner_ok(u["id"], u["username"])
+    plan_name = "👑 Owner" if own else T["plan_names"][lang][plan]
+    text = t("welcome", lang, name=uname_from_row(u), plan=plan_name, left=left_text(u, plan, lang))
+    kb = menu_kb(lang, own or db.is_admin(u["id"]))
+    if edit_msg:
+        try: return await msg.edit_text(text, reply_markup=kb)
+        except Exception: pass
+    await msg.reply_text(text, reply_markup=kb)
+
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    eu = update.effective_user
+    log.info("start from id=%s username=%s name=%s", eu.id, eu.username, eu.first_name)
+    u = db.get_user(eu.id, uname(eu))
+    ctx.user_data.clear()
+    if ctx.args and ctx.args[0].startswith("g_"):
+        res, r = db.redeem(eu.id, ctx.args[0][2:])
+        lang = db.get_user(eu.id)["lang"]
+        await update.message.reply_text(t("gift_ok", lang, plan=r["plan"].title(), d=db.fmt_secs((r["secs"] if "secs" in r.keys() and r["secs"] else r["days"] * 86400), lang)) if res == "ok" else T["gift_bad"][res][lang])
+    if u["lang_set"] if "lang_set" in u.keys() else False:
+        return await show_menu(update.message, db.get_user(eu.id), db.get_user(eu.id)["lang"])
+    await update.message.reply_text(t("choose_lang", "ar"), reply_markup=M([[B("🇸🇦 العربية", callback_data="l:ar"), B("🇬🇧 English", callback_data="l:en")]]))
+
+async def menu_cmd(update, ctx):
+    g = await gate(update, ctx)
+    if g: ctx.user_data.clear(); await show_menu(update.message, db.get_user(update.effective_user.id), g[2])
+
+def tts_picker_kb(ctx, lang):
+    cur_v = ctx.user_data.get("voice")
+    cur_s = ctx.user_data.get("style", "normal")
+    rows = [[B(("✅ " if cur_s == s else "") + lbl, callback_data=f"vs:{s}")] for s, lbl in list(tts.STYLE_LABELS.items())[:3]]
+    rows.append([B(("✅ " if cur_s == s else "") + lbl, callback_data=f"vs:{s}") for s, lbl in list(tts.STYLE_LABELS.items())[3:]])
+    rows.append([B(("✅ " if not cur_v else "") + t("voice_auto", lang), callback_data="v:auto")])
+    for i in range(0, len(tts.VOICES), 2):
+        row = []
+        for vid, lbl in tts.VOICES[i:i+2]:
+            row.append(B(("✅ " if cur_v == vid else "") + lbl, callback_data=f"v:{vid}"))
+        rows.append(row)
+    rows.append([B(t("btn_back", lang), callback_data="m:home")])
+    return M(rows)
+
+def voice_label(ctx, lang):
+    v = ctx.user_data.get("voice")
+    if not v: return t("voice_auto", lang)
+    return dict(tts.VOICES).get(v, v)
+
+async def show_tts_picker(q, ctx, lang, lim):
+    txt = t("pick_voice", lang, n=lim["tts_chars"], v=voice_label(ctx, lang), st=tts.STYLE_LABELS.get(ctx.user_data.get("style", "normal"), ""))
+    await edit(q, txt, tts_picker_kb(ctx, lang))
+
+async def callbacks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    eu = update.effective_user; data = q.data
+    if data.startswith("a:"):
+        return await admin.on_callback(update, ctx) if admin_ok(eu) else None
+    if data == "m:home":
+        g = await gate(update, ctx)
+        if not g: return
+        ctx.user_data.pop("mode", None)
+        return await show_menu(q.message, g[0], g[2], edit_msg=True)
+    if data.startswith("l:"):
+        db.get_user(eu.id, uname(eu)); db.set_lang_chosen(eu.id, data[2:])
+        return await show_menu(q.message, db.get_user(eu.id), data[2:], edit_msg=True)
+    g = await gate(update, ctx)
+    if not g: return
+    u, plan, lang = g
+    own = owner_ok(eu.id, eu.username)
+    lim = C.LIMITS["pro" if own else plan]
+    cmd = data.split(":", 1)[1]
+    if data.startswith("buy:"):
+        return await send_invoice(q.message, ctx, cmd, lang)
+    if data.startswith("cb:"):
+        idx = int(cmd); btns = db.get_buttons()
+        if 0 <= idx < len(btns) and btns[idx]["kind"] == "text":
+            return await edit(q, btns[idx]["value"], back_kb(lang))
+        return
+    if data.startswith("v:"):
+        ctx.user_data["voice"] = None if cmd == "auto" else cmd
+        ctx.user_data["mode"] = "tts"
+        return await show_tts_picker(q, ctx, lang, lim)
+    if data.startswith("vs:"):
+        ctx.user_data["style"] = cmd
+        ctx.user_data["mode"] = "tts"
+        return await show_tts_picker(q, ctx, lang, lim)
+    ctx.user_data.pop("mode", None)
+    if cmd == "lang":
+        return await edit(q, t("choose_lang", lang), M([[B("🇸🇦 العربية", callback_data="l:ar"), B("🇬🇧 English", callback_data="l:en")]]))
+    if cmd == "about":
+        return await edit(q, t("about_text", lang), back_kb(lang))
+    if cmd == "plans":
+        txt = t("plans_text", lang, plus=plan_desc("plus", lang), pro=plan_desc("pro", lang))
+        rows = [[B(f"{p.title()} - {C.STARS_PRICE[p]} ⭐", callback_data=f"buy:{p}")] for p in ("plus", "pro") if C.STARS_PRICE[p]]
+        return await edit(q, txt, M(rows + [[B(t("btn_back", lang), callback_data="m:home")]]))
+    if cmd == "acct":
+        use = "\n".join(f"• {f}: {db.used(eu.id, f)}/{lim[f]}" for f in ("chat", "tts", "stt", "clone", "code", "dub"))
+        return await edit(q, t("acct", lang, id=eu.id, plan=T["plan_names"][lang][plan], left=left_text(u, plan, lang), use=use), back_kb(lang))
+    if cmd == "gift":
+        ctx.user_data["mode"] = "gift"; return await edit(q, t("gift_ask", lang), back_kb(lang))
+    if cmd in ("apk", "video"):
+        return await edit(q, t("soon", lang), back_kb(lang))
+    if cmd in ("clone", "dub") and not own and plan != "pro":
+        return await edit(q, t("pro_only", lang), back_kb(lang))
+    # feature modes (gated)
+    feat = {"chat": "chat", "tts": "tts", "stt": "stt", "clone": "clone", "code": "code", "dub": "dub", "isolate": "isolate"}[cmd]
+    if await gate(update, ctx, feat) is None: return
+    if cmd in ("clone", "dub") and not plugins.ENABLED.get(cmd):
+        return await edit(q, t("fish_off", lang), back_kb(lang))
+    if cmd == "isolate" and not plugins.ENABLED.get("isolate"):
+        return await edit(q, t("soon", lang), back_kb(lang))
+    ctx.user_data["mode"] = cmd
+    if cmd == "tts":
+        return await show_tts_picker(q, ctx, lang, lim)
+    await edit(q, {"chat": t("chat_on", lang, n=lim["chat"]),
+        "stt": t("stt_on", lang, n=lim["stt"]),
+        "clone": t("clone_on", lang, n=lim["clone"]),
+        "code": t("code_on", lang, n=lim["code"]),
+        "dub": t("dub_on", lang, n=lim["dub"]),
+        "isolate": t("isolate_on", lang, q=t("isolate_high" if (own or plan == "pro") else "isolate_std", lang), n=lim["isolate"])}[cmd], back_kb(lang))
+
+def plan_desc(p, lang):
+    l = C.LIMITS[p]
+    if lang == "ar":
+        return f"استنساخ صوت {l['clone']}/يوم • دبلجة {l['dub']}/يوم • نص لكلام حتى {l['tts_chars']} حرف • بناء كود {l['code']}/يوم • دردشة {l['chat']}/يوم"
+    return f"{l['clone']} voice clones/day • {l['dub']} dubs/day • TTS up to {l['tts_chars']} chars • {l['code']} code builds/day • {l['chat']} chats/day"
+
+async def send_invoice(msg, ctx, plan, lang):
+    if plan not in C.STARS_PRICE or not C.STARS_PRICE[plan]: return
+    await ctx.bot.send_invoice(msg.chat_id, f"Tools AI {plan.title()}", f"{C.PLAN_DAYS} days", f"plan:{plan}", "XTR", [LabeledPrice(plan.title(), C.STARS_PRICE[plan])], provider_token="")
+
+async def precheckout(update, ctx): await update.pre_checkout_query.answer(ok=True)
+async def paid(update, ctx):
+    plan = update.message.successful_payment.invoice_payload.split(":")[1]
+    db.grant(update.effective_user.id, plan, C.PLAN_DAYS)
+    lang = db.get_user(update.effective_user.id)["lang"]
+    await update.message.reply_text(t("gift_ok", lang, plan=plan.title(), d=C.PLAN_DAYS))
+
+CODE_SYS = ("You are Tools AI Code Builder. The user describes a program. Reply with exactly:\n"
+            "TITLE: <short title>\nEXT: <file extension, e.g. py, js, html>\n"
+            "then the complete, correct, runnable code. Follow the target language's current standard. No explanations, no markdown fences.")
+
+async def text_in(update, ctx):
+    g = await gate(update, ctx)
+    if not g: return
+    u, plan, lang = g; uid = u["id"]; own = owner_ok(uid, update.effective_user.username)
+    mode = ctx.user_data.get("mode"); txt = update.message.text
+    db.log_msg(uid, update.message.message_id, "text", txt)
+    if await admin.on_text(update, ctx): return
+    try:
+        if mode == "gift":
+            res, r = db.redeem(uid, txt); ctx.user_data.pop("mode")
+            if res == "ok": return await update.message.reply_text(t("gift_ok", lang, plan=r["plan"].title(), d=db.fmt_secs((r["secs"] if "secs" in r.keys() and r["secs"] else r["days"] * 86400), lang)))
+            return await update.message.reply_text(T["gift_bad"][res][lang])
+        if mode == "chat":
+            if await gate(update, ctx, "chat") is None: return
+            h = ctx.user_data.setdefault("hist", [])
+            h.append({"role": "user", "content": txt}); del h[:-12]
+            await ctx.bot.send_chat_action(update.effective_chat.id, "typing")
+            ans = await chat.ask([{"role": "system", "content": "You are Tools AI, a helpful assistant. Reply in the user's language."}] + h)
+            h.append({"role": "assistant", "content": ans}); db.bump(uid, "chat")
+            return await update.message.reply_text(ans[:4000])
+        if mode == "code":
+            if await gate(update, ctx, "code") is None: return
+            await ctx.bot.send_chat_action(update.effective_chat.id, "typing")
+            ans = await chat.ask([{"role": "system", "content": CODE_SYS}, {"role": "user", "content": txt}])
+            db.bump(uid, "code")
+            title, ext, code = "snippet", "txt", ans
+            lines = ans.split("\n")
+            if lines and lines[0].startswith("TITLE:"): title = lines.pop(0)[6:].strip()[:60]
+            if lines and lines[0].startswith("EXT:"): ext = "".join(c for c in lines.pop(0)[4:].strip().lower() if c.isalnum())[:10] or "txt"
+            code = "\n".join(lines).strip().strip("`")
+            if len(code) > 800:
+                f = io.BytesIO(code.encode()); f.name = ("".join(c if c.isalnum() else "_" for c in title) or "code") + "." + ext
+                return await update.message.reply_document(f, caption=f"👨‍💻 {title}")
+            return await update.message.reply_text(f"👨‍💻 {title}\n\n{code}")
+        if mode == "tts":
+            if await gate(update, ctx, "tts") is None: return
+            lim = C.LIMITS["pro" if own else plan]["tts_chars"]
+            path = await tts.speak(txt[:lim], ctx.user_data.get("voice"), ctx.user_data.get("style", "normal")); db.bump(uid, "tts")
+            with open(path, "rb") as f: await update.message.reply_voice(f)
+            return os.remove(path)
+        if mode == "clone" and ctx.user_data.get("sample"):
+            if await gate(update, ctx, "clone") is None: return
+            ok, res = await plugins.clone_voice(ctx.user_data["sample"], txt[:C.LIMITS["pro" if own else plan]["tts_chars"]])
+            if not ok: log.warning("clone failed: %s", res); return await update.message.reply_text(t("error", lang))
+            db.bump(uid, "clone"); return await update.message.reply_voice(io.BytesIO(res))
+    except Exception:
+        log.exception("handler error"); return await update.message.reply_text(t("error", lang))
+    await show_menu(update.message, u, lang)
+
+async def voice_in(update, ctx):
+    g = await gate(update, ctx)
+    if not g: return
+    u, plan, lang = g; uid = u["id"]; mode = ctx.user_data.get("mode")
+    db.log_msg(uid, update.message.message_id, "voice", "")
+    if mode not in ("stt", "clone", "tts", "dub", "isolate"): return await show_menu(update.message, u, lang)
+    f = await (update.message.voice or update.message.audio).get_file()
+    path = f"/tmp/{uid}_{int(time.time())}.ogg"; await f.download_to_drive(path)
+    try:
+        if mode == "stt":
+            if await gate(update, ctx, "stt") is None: return
+            await update.message.reply_text(await stt.transcribe(path)); db.bump(uid, "stt"); os.remove(path)
+        elif mode == "tts":
+            if await gate(update, ctx, "tts") is None: return
+            said = await stt.transcribe(path); os.remove(path)
+            if not said.strip(): return await update.message.reply_text(t("error", lang))
+            lim = C.LIMITS["pro" if owner_ok(uid, update.effective_user.username) else plan]["tts_chars"]
+            out = await tts.speak(said[:lim], ctx.user_data.get("voice"), ctx.user_data.get("style", "normal")); db.bump(uid, "tts")
+            await update.message.reply_text(f"📝 {said[:500]}")
+            with open(out, "rb") as vf: await update.message.reply_voice(vf)
+            os.remove(out)
+        elif mode == "clone":
+            ctx.user_data["sample"] = path
+            await update.message.reply_text({"ar": "تمام، الحين أرسل النص.", "en": "Got it, now send the text."}[lang])
+        elif mode == "isolate":
+            if await gate(update, ctx, "isolate") is None: return
+            own2 = owner_ok(uid, update.effective_user.username)
+            high = own2 or plan == "pro"
+            await ctx.bot.send_chat_action(update.effective_chat.id, "record_voice")
+            ok, res = await plugins.isolate_voice(path, high)
+            os.remove(path)
+            if not ok: log.warning("isolate failed: %s", res); return await update.message.reply_text(t("error", lang))
+            db.bump(uid, "isolate")
+            with open(res, "rb") as vf: await update.message.reply_voice(vf, caption="🎙 " + (t("isolate_high", lang) if high else t("isolate_std", lang)))
+            os.remove(res)
+        elif mode == "dub":
+            if await gate(update, ctx, "dub") is None: return
+            said = await stt.transcribe(path)
+            if not said.strip(): return await update.message.reply_text(t("error", lang))
+            target = "English" if any('\u0600' <= c <= '\u06ff' for c in said) else "Arabic"
+            translated = await chat.ask([{"role": "system", "content": f"Translate the user's text to natural {target}. Output only the translation."},
+                                         {"role": "user", "content": said}])
+            ok, res = await plugins.clone_voice(path, translated[:C.LIMITS["pro" if owner_ok(uid, update.effective_user.username) else plan]["tts_chars"]])
+            os.remove(path)
+            if not ok: log.warning("dub failed: %s", res); return await update.message.reply_text(t("error", lang))
+            db.bump(uid, "dub")
+            await update.message.reply_text(f"🎬 {translated[:500]}")
+            await update.message.reply_voice(io.BytesIO(res))
+    except Exception:
+        log.exception("voice error"); await update.message.reply_text(t("error", lang))
+
+# ---- admin (owner only) ----
+def owner_only(fn):
+    async def w(update, ctx):
+        if not owner_ok(update.effective_user.id, update.effective_user.username): return
+        return await fn(update, ctx)
+    return w
+def admin_only(fn):
+    async def w(update, ctx):
+        if not admin_ok(update.effective_user): return
+        return await fn(update, ctx)
+    return w
+async def myid(update, ctx): await update.message.reply_text(f"Your Telegram ID: {update.effective_user.id}")
+@admin_only
+async def a_help(update, ctx):
+    await admin.open_panel(update.message)
+@owner_only
+async def a_gen(update, ctx):
+    try: plan, days, n = ctx.args[0], int(ctx.args[1]), int(ctx.args[2]); mu = int(ctx.args[3]) if len(ctx.args) > 3 else 1
+    except Exception: return await update.message.reply_text("/gen <plus|pro> <days> <count> [max_uses]")
+    if plan not in ("plus", "pro") or n > 100: return await update.message.reply_text("plan plus|pro, count<=100")
+    await update.message.reply_text("\n".join(db.make_codes(plan, days, n, mu)))
+@owner_only
+async def a_grant(update, ctx):
+    try: x, plan, days = ctx.args[0], ctx.args[1], int(ctx.args[2]); u = db.find_user(x); assert u and plan in ("plus", "pro")
+    except Exception: return await update.message.reply_text("/grant <@user|id> <plus|pro> <days> (user must have started the bot)")
+    db.grant(u["id"], plan, days); await update.message.reply_text("ok")
+@owner_only
+async def a_revoke(update, ctx):
+    u = db.find_user(ctx.args[0]) if ctx.args else None
+    if not u: return await update.message.reply_text("user not found")
+    db.revoke(u["id"]); await update.message.reply_text("revoked (trial also ended)")
+@owner_only
+async def a_ban(update, ctx):
+    u = db.find_user(ctx.args[0]) if ctx.args else None
+    if not u: return await update.message.reply_text("user not found")
+    db.ban(u["id"], 0 if update.message.text.startswith("/unban") else 1); await update.message.reply_text("ok")
+@owner_only
+async def a_stats(update, ctx): await update.message.reply_text("\n".join(f"{k}: {v}" for k, v in db.stats().items()))
+@owner_only
+async def a_user(update, ctx):
+    u = db.find_user(ctx.args[0]) if ctx.args else None
+    if not u: return await update.message.reply_text("user not found")
+    p, e = db.effective_plan(u); await update.message.reply_text(f"{u['id']} {u['username']} plan={p} banned={u['banned']} lang={u['lang']}")
+@owner_only
+async def a_broadcast(update, ctx):
+    text = " ".join(ctx.args); n = 0
+    for uid in db.all_user_ids():
+        try: await ctx.bot.send_message(uid, text); n += 1
+        except Exception: pass
+    await update.message.reply_text(f"sent to {n}")
+
+def main():
+    assert C.BOT_TOKEN, "Set BOT_TOKEN"
+    import shutil
+    log.info("startup: ffmpeg=%s fish=%s", bool(shutil.which("ffmpeg")), bool(C.FISH_API_KEY))
+    db.init()
+    app = Application.builder().token(C.BOT_TOKEN).build()
+    for name, fn in [("start", start), ("menu", menu_cmd), ("myid", myid), ("admin", a_help), ("gen", a_gen), ("grant", a_grant),
+                     ("revoke", a_revoke), ("ban", a_ban), ("unban", a_ban), ("stats", a_stats), ("user", a_user), ("broadcast", a_broadcast)]:
+        app.add_handler(CommandHandler(name, fn))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(PreCheckoutQueryHandler(precheckout))
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, paid))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_in))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_in))
+    if C.WEBHOOK_URL:
+        app.run_webhook(listen="0.0.0.0", port=C.PORT, url_path=C.BOT_TOKEN, webhook_url=f"{C.WEBHOOK_URL}/{C.BOT_TOKEN}", secret_token=C.WEBHOOK_SECRET)
+    else:
+        app.run_polling()
+if __name__ == "__main__": main()
