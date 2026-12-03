@@ -141,11 +141,22 @@ async def help_cmd(update, ctx):
     if not g: return
     await update.message.reply_text(t("help_text", g[2]), reply_markup=back_kb(g[2]))
 
-BOT_COMMANDS = [("start", "البداية / Start"), ("menu", "القائمة / Menu"), ("chat", "دردشة AI / AI chat"),
-                ("tts", "نص إلى كلام / Text to speech"), ("stt", "كلام إلى نص / Speech to text"),
-                ("video", "فيديو AI / AI video"), ("gift", "كود هدية / Gift code"),
-                ("plans", "الخطط / Plans"), ("help", "المساعدة / Help"), ("about", "حول / About"),
-                ("lang", "اللغة / Language")]
+async def restart_cmd(update, ctx):
+    """Wipes the user's current flow state and re-sends the start screen."""
+    ctx.user_data.clear()
+    await start(update, ctx)
+
+BOT_COMMANDS_AR = [("start", "البداية"), ("restart", "إعادة تشغيل المحادثة"), ("menu", "القائمة الرئيسية"),
+                   ("chat", "دردشة AI"), ("tts", "نص إلى كلام"), ("stt", "كلام إلى نص"),
+                   ("video", "فيديو AI"), ("gift", "استبدال كود هدية"),
+                   ("plans", "الخطط والأسعار"), ("help", "المساعدة"), ("about", "حول البوت"),
+                   ("lang", "تغيير اللغة")]
+BOT_COMMANDS_EN = [("start", "Start"), ("restart", "Restart the conversation"), ("menu", "Main menu"),
+                   ("chat", "AI chat"), ("tts", "Text to speech"), ("stt", "Speech to text"),
+                   ("video", "AI video"), ("gift", "Redeem a gift code"),
+                   ("plans", "Plans and prices"), ("help", "Help"), ("about", "About the bot"),
+                   ("lang", "Change language")]
+BOT_COMMANDS = [(n, a + " / " + e) for (n, a), (_, e) in zip(BOT_COMMANDS_AR, BOT_COMMANDS_EN)]
 
 def tts_picker_kb(ctx, lang):
     cur_v = ctx.user_data.get("voice")
@@ -611,7 +622,7 @@ def main():
     app = Application.builder().token(C.BOT_TOKEN).build()
     for name, fn in [("start", start), ("menu", menu_cmd), ("myid", myid), ("admin", a_help), ("gen", a_gen), ("grant", a_grant),
                      ("revoke", a_revoke), ("ban", a_ban), ("unban", a_ban), ("stats", a_stats), ("user", a_user), ("broadcast", a_broadcast),
-                     ("help", help_cmd), ("plans", _screen_cmd("m:plans")), ("about", _screen_cmd("m:about")),
+                     ("help", help_cmd), ("restart", restart_cmd), ("plans", _screen_cmd("m:plans")), ("about", _screen_cmd("m:about")),
                      ("lang", _screen_cmd("m:lang")), ("gift", _screen_cmd("m:gift")), ("chat", _screen_cmd("m:chat")),
                      ("tts", _screen_cmd("m:tts")), ("stt", _screen_cmd("m:stt")), ("video", _screen_cmd("m:video"))]:
         app.add_handler(CommandHandler(name, fn))
@@ -640,11 +651,12 @@ def main():
             return _web.Response(status=200)
         async def _run():
             await app.initialize(); await app.start()
-            from telegram import BotCommand
-            cmds = [BotCommand(n, d) for n, d in BOT_COMMANDS]
+            from telegram import BotCommand, MenuButtonCommands
             try:
-                await app.bot.set_my_commands(cmds)
-                await app.bot.set_my_commands(cmds, language_code="ar")
+                await app.bot.set_my_commands([BotCommand(n, d) for n, d in BOT_COMMANDS])                 # default scope, bilingual
+                await app.bot.set_my_commands([BotCommand(n, d) for n, d in BOT_COMMANDS_AR], language_code="ar")
+                await app.bot.set_my_commands([BotCommand(n, d) for n, d in BOT_COMMANDS_EN], language_code="en")
+                await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())                     # the "Menu" button opens the / list
             except Exception: log.exception("set_my_commands failed")
             await app.bot.set_webhook(f"{C.WEBHOOK_URL}/{C.BOT_TOKEN}", secret_token=C.WEBHOOK_SECRET, allowed_updates=_Upd.ALL_TYPES)
             wa = _web.Application()
