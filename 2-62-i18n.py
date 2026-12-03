@@ -53,8 +53,8 @@ T = {
 "dub_on": {"ar": "أرسل رسالة صوتية وأدبلجها لك بنفس الصوت للغة الثانية (عربي ↔ إنجليزي). (حد خطتك: {n}/يوم)", "en": "Send a voice message and I'll dub it into the other language (Arabic ↔ English) in the same voice. (Your plan limit: {n}/day)"},
 "dub_off": {"ar": "الدبلجة تحتاج مفتاح Fish Audio (يضيفه المالك قريباً).", "en": "Dubbing needs the Fish Audio key (the owner is adding it soon)." },
 
-"help_text": {"ar": "🆘 المساعدة\n\nالأوامر:\n/start البداية\n/menu القائمة الرئيسية\n/chat دردشة AI\n/tts نص إلى كلام\n/stt كلام إلى نص\n/video فيديو AI\n/gift استبدال كود هدية\n/plans الخطط والأسعار\n/about حول البوت\n/lang تغيير اللغة\n/help هذه الرسالة\n\nأو استخدم الأزرار في القائمة: كل شيء يشتغل بالضغط.",
-              "en": "🆘 Help\n\nCommands:\n/start start\n/menu main menu\n/chat AI chat\n/tts text to speech\n/stt speech to text\n/video AI video\n/gift redeem a gift code\n/plans plans and prices\n/about about the bot\n/lang change language\n/help this message\n\nOr use the menu buttons: everything works by tapping."},
+"help_text": {"ar": "🆘 المساعدة\n\nالأوامر:\n/start البداية\n/restart إعادة تشغيل المحادثة\n/menu القائمة الرئيسية\n/chat دردشة AI\n/tts نص إلى كلام\n/stt كلام إلى نص\n/video فيديو AI\n/gift استبدال كود هدية\n/plans الخطط والأسعار\n/about حول البوت\n/lang تغيير اللغة\n/help هذه الرسالة\n\nأو استخدم الأزرار في القائمة: كل شيء يشتغل بالضغط.",
+              "en": "🆘 Help\n\nCommands:\n/start start\n/restart restart the conversation\n/menu main menu\n/chat AI chat\n/tts text to speech\n/stt speech to text\n/video AI video\n/gift redeem a gift code\n/plans plans and prices\n/about about the bot\n/lang change language\n/help this message\n\nOr use the menu buttons: everything works by tapping."},
 
 "btn_vch": {"ar": "🎭 تغيير الصوت", "en": "🎭 Voice changer"},
 "vch_pick": {"ar": "🎭 اختر الصوت الجديد، ثم أرسل مقطعك الصوتي:", "en": "🎭 Pick the new voice, then send your audio:"},
