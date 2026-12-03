@@ -1,0 +1,6 @@
+python-telegram-bot[webhooks]==21.6
+edge-tts
+httpx
+ormsgpack
+psycopg2-binary
+faster-whisper
