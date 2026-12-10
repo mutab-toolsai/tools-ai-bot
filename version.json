@@ -1,1 +1,8 @@
-{"versionCode":2,"versionName":"2.0","notes":"الإصدار الثاني: تحكم كامل بالمجموعات (عرض الأعضاء والرسائل، حذف، تثبيت، كتم تلقائي، حظر، تغيير الاسم والوصف، رابط دعوة)، تسجيل رسالة صوتية بصوتك أو بصوت AI وإرسالها للمجموعة، أوامر إشراف بالرد داخل المجموعة (حظر/كتم/حذف/تثبيت). ملاحظة: لتغيّر مفتاح التوقيع يجب حذف الإصدار 1.0 قبل تثبيت هذه النسخة.","apk":["https://raw.githubusercontent.com/mutab-toolsai/tools-ai-bot/main/panel-2.0.apk","https://github.com/mutab-toolsai/tools-ai-bot/raw/main/panel-2.0.apk"]}
+{
+  "versionCode": 3,
+  "versionName": "3.0",
+  "notes": "إشعارات في المجموعة عند الحظر أو الكتم، مع سبب اختياري. ترحيب تلقائي وقوانين قابلة للتعديل لكل مجموعة. إشراف برقم العضو من اللوحة. يُثبّت فوق الإصدار 2.0 بدون حذفه.",
+  "apk": [
+    "https://raw.githubusercontent.com/mutab-toolsai/tools-ai-bot/main/6-panel-3.0.apk"
+  ]
+}
