@@ -1,5 +1,5 @@
 from __future__ import annotations
-import asyncio, hashlib, hmac, json, logging, re, secrets, time, unicodedata
+import asyncio, hashlib, hmac, io, json, logging, re, secrets, shutil, time, unicodedata, wave
 from contextlib import closing, contextmanager
 import sqlite3
 from aiohttp import web
@@ -26,6 +26,37 @@ LABELS = {
 EDITABLE={'server_stop','server_restart','bot_start'}
 DELAYABLE={'server_stop','server_restart'}
 MAX_DELAY=900
+SOUND_SLOTS={'countdown':3, 'execution':12}
+SOUND_UPLOAD_LIMIT=512*1024
+SOUND_REVISION=re.compile(r'[0-9a-f]{32}')
+
+async def normalize_sound(data,limit):
+    if data.startswith(b'RIFF') and data[8:12]==b'WAVE': fmt='wav'
+    elif len(data)>=12 and data[4:8]==b'ftyp': fmt='mov'
+    elif data.startswith(b'OggS'): fmt='ogg'
+    elif data.startswith(b'ID3') or len(data)>2 and data[0]==255 and data[1]&224==224: fmt='mp3'
+    else:raise ValueError('unsupported_notice_audio')
+    binary=shutil.which('ffmpeg')
+    if not binary:raise RuntimeError('notice_audio_unavailable')
+    source=['-enable_drefs','0','-i','cache:pipe:0'] if fmt=='mov' else ['-i','pipe:0']
+    proc=await asyncio.create_subprocess_exec(binary,'-v','error','-nostdin','-protocol_whitelist','pipe,cache',
+        '-threads','1','-f',fmt,*source,'-map','0:a:0','-vn','-sn','-dn','-t',str(limit+1),
+        '-ar','16000','-ac','1','-c:a','pcm_s16le','-f','s16le','pipe:1',
+        stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+    try:
+        pcm,_=await asyncio.wait_for(proc.communicate(data),6)
+    finally:
+        if proc.returncode is None:
+            try:proc.kill()
+            except ProcessLookupError:pass
+            await proc.wait()
+    if proc.returncode!=0 or not 1600<=len(pcm):raise ValueError('unsupported_notice_audio')
+    if len(pcm)>limit*32000:raise ValueError('notice_audio_too_long')
+    result=io.BytesIO()
+    with wave.open(result,'wb') as out:
+        out.setparams((1,2,16000,0,'NONE','not compressed'));out.writeframes(pcm)
+    return result.getvalue(),len(pcm)*1000//32000
+
 
 def arabic_ok(text):
     return not any(ch.isalpha() and 'ARABIC' not in unicodedata.name(ch,'') for ch in text)
@@ -51,7 +82,28 @@ class NoticeReceipts:
             q('CREATE TABLE IF NOT EXISTS toolsai_notice_receipt_v2 (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires BIGINT NOT NULL)')
             q('CREATE TABLE IF NOT EXISTS toolsai_notice_lease_v2 (slot INTEGER PRIMARY KEY, id TEXT NOT NULL, expires BIGINT NOT NULL)')
             q("CREATE TABLE IF NOT EXISTS toolsai_notice_preferences_v2 (action TEXT PRIMARY KEY, active INTEGER NOT NULL, custom TEXT NOT NULL, lead INTEGER NOT NULL, revision BIGINT NOT NULL)")
+            binary='BYTEA' if self.db.DATABASE_URL else 'BLOB'
+            q(f'CREATE TABLE IF NOT EXISTS toolsai_notice_sounds_v1 (slot TEXT PRIMARY KEY, revision TEXT NOT NULL, duration_ms INTEGER NOT NULL, data {binary} NOT NULL)')
             for op in LABELS:q('INSERT INTO toolsai_notice_preferences_v2(action,active,custom,lead,revision) VALUES (?,1,?,0,0) ON CONFLICT(action) DO NOTHING',(op,''))
+    def sound_versions(self):
+        with self.query() as q:
+            rows=q('SELECT slot,revision,duration_ms FROM toolsai_notice_sounds_v1').fetchall()
+            unpacked=(tuple(row.values()) if isinstance(row,dict) else row for row in rows)
+            return {slot:{'revision':revision,'duration_ms':duration} for slot,revision,duration in unpacked if slot in SOUND_SLOTS}
+    def sound_data(self,slot,revision):
+        with self.query() as q:
+            row=q('SELECT data FROM toolsai_notice_sounds_v1 WHERE slot=? AND revision=?',(slot,revision)).fetchone()
+            return bytes(row['data'] if isinstance(row,dict) else row[0]) if row else None
+    def save_sound(self,slot,expected,data,duration):
+        revision=secrets.token_hex(16)
+        with self.query() as q:
+            if expected:
+                changed=q('UPDATE toolsai_notice_sounds_v1 SET revision=?,duration_ms=?,data=? WHERE slot=? AND revision=?',
+                          (revision,duration,data,slot,expected)).rowcount
+            else:
+                changed=q('INSERT INTO toolsai_notice_sounds_v1 VALUES (?,?,?,?) ON CONFLICT(slot) DO NOTHING',
+                          (slot,revision,duration,data)).rowcount
+        return {'revision':revision,'duration_ms':duration} if changed==1 else None
     def preference(self,op):
         with self.query() as q:
             row=q('SELECT active,custom,lead,revision FROM toolsai_notice_preferences_v2 WHERE action=?',(op,)).fetchone()
@@ -102,7 +154,7 @@ class PanelOperations:
         self.db,self.bot=db,bot
         self.enabled,self.remote,self.restart,self.gate_secret=enabled,remote,restart,gate_secret
         self.sleep=sleep;self.delay=delay;self.remote_ready=remote_ready;self.groups=PanelGroups(bot,db.has_active_group)
-        self.store=NoticeReceipts(db);self.drafts={};self.jobs={};self.running=set()
+        self.store=NoticeReceipts(db);self.drafts={};self.jobs={};self.running=set();self.upload_lock=asyncio.Lock()
 
     def private_signature(self, users, groups):
         return hashlib.sha256(json.dumps([users,groups],separators=(',',':')).encode()).hexdigest()
@@ -172,7 +224,7 @@ class PanelOperations:
                  'notice_type_enabled':bool(active),'delay_seconds':lead,
                  'users':len(users),'groups':len(groups),'groups_without_bot_admin':excluded,'notices_enabled':self.enabled(),
                  'expires':expire}
-        self.drafts[ident]={'preview':preview,'audience':self.private_signature(users,groups),'expires':expire,'revision':revision}
+        self.drafts[ident]={'preview':preview,'audience':self.private_signature(users,groups),'expires':expire,'revision':revision,'reason_ar':a.strip() or 'إصلاحات روتينية'}
         return preview
 
     async def confirm(self, body):
@@ -191,6 +243,13 @@ class PanelOperations:
         timeout=int(time.time())+max(300,min(1800,total*3))+preview['delay_seconds']
         if not self.store.reserve(ident,timeout):return reply({'error':'another_operation_in_progress'},409)
         job={'expires':timeout,'action':preview['action'],'accepted':0,'required':total,'state':'notifying','revision':rev}
+        try:
+            versions=self.store.sound_versions()
+        except Exception:
+            log.warning('notice_sound_unavailable')
+            versions={}
+        job['audio']={'reason_ar':draft['reason_ar'],'label':preview['label'],
+                      'versions':{k:v['revision'] for k,v in versions.items()}}
         self.jobs[ident]=job; self.running.add(ident);self.drafts.pop(ident,None)
         task=asyncio.create_task(self.run(ident,preview,draft['audience'])); job['task']=task
         return reply({'id':ident,'state':'notifying'},202)
@@ -270,7 +329,7 @@ class PanelOperations:
                 if not still_allowed():end('notice_settings_changed_no_action');return
                 if not self.store.advance(ident,'notifying','waiting'):
                     end('interrupted_no_action');return
-                phase='waiting';job['state']='waiting';job['not_before']=int(time.time())+lead
+                phase='waiting';job['state']='waiting';job['not_before_ms']=time.time_ns()//1_000_000+lead*1000;job['not_before']=job['not_before_ms']//1000
                 await self.delay(lead)
                 if not still_allowed():end('notice_settings_changed_no_action');return
                 if op in REMOTE and self.remote_ready is not None and not await self.remote_ready():
@@ -387,11 +446,40 @@ class PanelOperations:
             if not job:
                 shown='provider_outcome_unknown' if record[0]=='dispatching' else ('interrupted_no_action' if record[1]<time.time() else 'status_unconfirmed') if record[0] in ('notifying','waiting','notices_accepted') else record[0]
                 return reply({'state':shown})
-            return reply({k:v for k,v in job.items() if k in ('state','action','accepted','required','result','not_before','notice_failures','notice_failure_reasons')})
+            info={k:v for k,v in job.items() if k in ('state','action','accepted','required','result','not_before','not_before_ms','notice_failures','notice_failure_reasons','audio')}
+            info['server_now_ms']=time.time_ns()//1_000_000
+            return reply(info)
+        async def sounds(_):
+            data=self.store.sound_versions()
+            return reply({'slots':{k:{'max_seconds':v,**data.get(k,{})} for k,v in SOUND_SLOTS.items()},
+                          'max_upload_bytes':SOUND_UPLOAD_LIMIT})
+        async def sound_get(request):
+            slot=request.match_info['slot']; revision=request.match_info['revision']
+            if slot not in SOUND_SLOTS or not SOUND_REVISION.fullmatch(revision):return reply({'error':'notice_audio_not_found'},404)
+            data=self.store.sound_data(slot,revision)
+            if data is None:return reply({'error':'notice_audio_not_found'},404)
+            return web.Response(body=data,content_type='audio/wav',headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+        async def sound_put(request):
+            slot=request.match_info['slot']; expected=request.headers.get('X-Notice-Audio-Revision','')
+            if slot not in SOUND_SLOTS or expected and not SOUND_REVISION.fullmatch(expected):return reply({'error':'invalid_notice_audio'},400)
+            if request.content_length is None or not 1<=request.content_length<=SOUND_UPLOAD_LIMIT:
+                return reply({'error':'notice_audio_size'},413)
+            if self.upload_lock.locked():return reply({'error':'notice_audio_busy'},409)
+            async with self.upload_lock:
+                try:
+                    data,duration=await normalize_sound(await asyncio.wait_for(request.read(),9),SOUND_SLOTS[slot])
+                except ValueError as e:return reply({'error':str(e)},400)
+                except (TimeoutError,RuntimeError,OSError):return reply({'error':'notice_audio_unavailable'},503)
+                saved=self.store.save_sound(slot,expected,data,duration)
+            if not saved:return reply({'error':'notice_audio_changed'},409)
+            return reply({'slot':slot,**saved})
         p='/api/panel-v2/operations'
         app.router.add_get(p+'/capabilities',guard(capabilities))
         app.router.add_get(p+'/readiness',guard(readiness))
         app.router.add_get(p+'/preferences',guard(preferences))
+        app.router.add_get(p+'/sounds',guard(sounds))
+        app.router.add_get(p+'/sounds/{slot}/{revision}',guard(sound_get))
+        app.router.add_put(p+'/sounds/{slot}',guard(sound_put))
         app.router.add_post(p+'/preferences/{action}',guard(preference_update))
         app.router.add_post(p+'/preview',guard(preview))
         app.router.add_post(p+'/confirm',guard(confirm))
