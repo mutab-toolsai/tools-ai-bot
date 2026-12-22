@@ -109,6 +109,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     eu = update.effective_user
     log.info("start from id=%s username=%s name=%s", eu.id, eu.username, eu.first_name)
     u = db.get_user(eu.id, uname(eu))
+    if u is None:  # get_user inserts and returns None on first contact; read the committed row.
+        u = db.get_user(eu.id)
     ctx.user_data.clear()
     if ctx.args and ctx.args[0].startswith("g_"):
         res, r = db.redeem(eu.id, ctx.args[0][2:])
@@ -761,6 +763,9 @@ def main():
             wa.router.add_get("/health", _health)
             wa.router.add_post(f"/{C.BOT_TOKEN}", _hook)
             panel_api.register(wa, app)
+            import os, toolsai_mount
+            toolsai_mount.mount(wa, app, db, C, panel_api.group_tools, panel_api._auth,
+                                restart=lambda: asyncio.get_running_loop().call_later(1.0, os._exit, 0))
             runner = _web.AppRunner(wa); await runner.setup()
             await _web.TCPSite(runner, "0.0.0.0", C.PORT).start()
             log.info("webhook+health listening on :%s", C.PORT)

@@ -129,7 +129,7 @@ def register(wa, ptb_app):
         first = out[0] if isinstance(out, list) else out
         code = first["code"] if isinstance(first, dict) else first
         return web.json_response({"ok": True, "code": code,
-                                  "link": f"https://t.me/tools_ai_pro_bot?start={code}"})
+                                  "link": f"https://t.me/tools_ai_pro_bot?start=g_{code}"})
 
     async def code_delete(request):
         gone = db.delete_code(request.match_info["code"])

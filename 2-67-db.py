@@ -210,17 +210,14 @@ def wipe_msgs(uid=None):
             try: c.execute("DELETE FROM gmsgs")
             except Exception: pass
 def redeem(uid, code):
-    code = code.strip().upper()
-    with _c() as c:
-        r = c.execute("SELECT * FROM codes WHERE code=?", (code,)).fetchone()
-        if not r: return "invalid", None
-        if r["used"] >= r["max_uses"]: return "used", None
-        if c.execute("SELECT 1 FROM redeemed WHERE code=? AND uid=?", (code, uid)).fetchone(): return "already", None
-        c.execute("UPDATE codes SET used=used+1 WHERE code=?", (code,))
-        c.execute("INSERT INTO redeemed VALUES(?,?,?)", (code, uid, int(time.time())))
-    secs = r["secs"] if "secs" in r.keys() and r["secs"] else r["days"] * 86400
-    grant_secs(uid, r["plan"], secs)
-    return "ok", r
+    from toolsai_maintenance import Store
+    from toolsai_redeem import redeem as atomic_redeem
+    if DATABASE_URL:
+        from toolsai_mount import postgres_store
+        store = postgres_store()
+    else:
+        store = Store.sqlite(DB_PATH)
+    return atomic_redeem(store, uid, code)
 def _first(cur):
     r = cur.fetchone()
     return list(r.values())[0] if isinstance(r, dict) else r[0]
