@@ -1,9 +1,12 @@
 from __future__ import annotations
-import asyncio, hashlib, hmac, json, re, secrets, time, unicodedata
+import asyncio, hashlib, hmac, json, logging, re, secrets, time, unicodedata
 from contextlib import closing, contextmanager
 import sqlite3
 from aiohttp import web
 from toolsai_group_policy import PanelGroups, GroupDenied
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
+
+log=logging.getLogger("toolsai.panel_notices")
 
 REMOTE = {'server_stop', 'server_restart', 'server_update'}
 LABELS = {
@@ -31,7 +34,7 @@ def notice_text(op, reason_ar, custom='', seconds=0):
     ar=LABELS[op][0]
     timing=f'خلال {seconds} ثانية من قبول تيليجرام كل التنبيهات' if seconds else 'بعد قبول تيليجرام كل التنبيهات'
     introduction=f'تنبيه من تولز أي آي: سيتم {ar} {timing}.'
-    return introduction+'\n'+(custom or f'السبب: {reason_ar or "إصلاحات روتينية"}.')
+    return introduction+f'\nالسبب: {reason_ar or "إصلاحات روتينية"}.'+('\n'+custom if custom else '')
 
 def reply(data,status=200):return web.json_response(data,status=status,headers={'Cache-Control':'no-store'})
 
@@ -220,6 +223,15 @@ class PanelOperations:
             except ValueError: end('target_unavailable_no_action');return
             if op in REMOTE and self.remote_ready is not None and not await self.remote_ready():
                 end('remote_unavailable_no_action');return
+            failures={}
+            def rejected(kind, reason=None):
+                failures[kind]=failures.get(kind,0)+1
+                job['notice_failures']=dict(failures)
+                if reason:
+                    reasons=job.setdefault('notice_failure_reasons',{})
+                    reasons[reason]=reasons.get(reason,0)+1
+                log.warning('notice_failure action=%s kind=%s accepted=%d required=%d',
+                            op,reason or kind,job['accepted'],job['required'])
             for cid in (*users,*groups):
                 if not still_allowed():end('notice_settings_changed_no_action');return
                 if int(time.time())>job['expires']:
@@ -229,10 +241,30 @@ class PanelOperations:
                     elif not self.db.has_user(cid):raise ValueError('user_no_longer_registered')
                     sent=await asyncio.wait_for(self.bot.send_message(cid,preview['notice'],disable_web_page_preview=True),12)
                     if not getattr(sent,'message_id',None):raise RuntimeError('not_accepted')
+                except (Forbidden, BadRequest) as exc:
+                    msg=str(exc).casefold()
+                    unreachable=next((reason for needle,reason in (
+                        ('chat not found','chat_not_found'), ('bot was blocked by the user','bot_blocked'),
+                        ('user is deactivated','user_deactivated'), ("bot can't initiate conversation with a user",'bot_cannot_initiate'))
+                        if needle in msg), None)
+                    if cid>0 and unreachable:
+                        rejected('unreachable_user',unreachable)
+                        # A definite refusal cannot count as acceptance, even if
+                        # the remaining recipients accept this conditional notice.
+                        continue
+                    rejected('telegram_rejected');end('notice_incomplete_no_action');return
+                except RetryAfter:
+                    rejected('rate_limited');end('notice_incomplete_no_action');return
+                except (NetworkError, TimeoutError):
+                    rejected('telegram_outcome_unknown');end('notice_incomplete_no_action');return
+                except (GroupDenied,ValueError):
+                    rejected('recipient_changed');end('notice_incomplete_no_action');return
                 except Exception:
-                    end('notice_incomplete_no_action');return
+                    rejected('unexpected');end('notice_incomplete_no_action');return
                 job['accepted']+=1
                 await self.sleep(0.06)  # Telegram pacing, not a user countdown or launch delay.
+            if failures:
+                end('notice_incomplete_no_action');return
             lead=preview['delay_seconds']
             if lead:
                 if not still_allowed():end('notice_settings_changed_no_action');return
@@ -355,7 +387,7 @@ class PanelOperations:
             if not job:
                 shown='provider_outcome_unknown' if record[0]=='dispatching' else ('interrupted_no_action' if record[1]<time.time() else 'status_unconfirmed') if record[0] in ('notifying','waiting','notices_accepted') else record[0]
                 return reply({'state':shown})
-            return reply({k:v for k,v in job.items() if k in ('state','action','accepted','required','result','not_before')})
+            return reply({k:v for k,v in job.items() if k in ('state','action','accepted','required','result','not_before','notice_failures','notice_failure_reasons')})
         p='/api/panel-v2/operations'
         app.router.add_get(p+'/capabilities',guard(capabilities))
         app.router.add_get(p+'/readiness',guard(readiness))
