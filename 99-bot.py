@@ -154,6 +154,9 @@ def _screen_cmd(data):
         await callbacks(_cb_shim(update, data), ctx)
     return handler
 
+async def myid(update, ctx):
+    await update.message.reply_text(f"Your Telegram ID: {update.effective_user.id}")
+
 async def help_cmd(update, ctx):
     g = await gate(update, ctx)
     if not g: return
