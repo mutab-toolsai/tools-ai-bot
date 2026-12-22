@@ -88,7 +88,7 @@ def mount(app,ptb_app,db,config,group_tools,panel_auth,*,restart=None):
     s=PanelNotices(store=postgres_store(),panel_auth=panel_auth,actor=actor,scope=scope,
         transport=TelegramSender(ptb_app.bot),service_actions=Actions(db,relay,restart),relay=relay,
         gate_secret=incoming,epoch=epoch,promo_guard=promo_guard,process_probe=process_probe,process_id=PROCESS_INSTANCE,
-        execution_allowed=os.environ.get("MAINTENANCE_EXECUTION_ENABLED")=="1")
+        execution_allowed=os.environ.get("MAINTENANCE_EXECUTION_ENABLED")=="1" and os.environ.get("MAINTENANCE_V2_ENFORCE")!="1")
     s.register(app)
     async def instance(q):
         if not panel_auth(q):raise web.HTTPUnauthorized()

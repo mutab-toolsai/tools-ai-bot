@@ -1,0 +1,293 @@
+from __future__ import annotations
+import asyncio, hashlib, hmac, json, re, secrets, time
+from contextlib import closing, contextmanager
+import sqlite3
+from aiohttp import web
+from toolsai_group_policy import PanelGroups, GroupDenied
+
+REMOTE = {'server_stop', 'server_restart', 'server_update'}
+LABELS = {
+ 'server_stop':('إيقاف خادم البوت','stopping the bot server'),
+ 'server_restart':('إعادة تشغيل خادم البوت','restarting the bot server'),
+ 'server_update':('تحديث خادم البوت','updating the bot server'),
+ 'bot_stop':('إيقاف البوت','stopping the bot'), 'bot_start':('تشغيل البوت','starting the bot'),
+ 'bot_restart':('إعادة تشغيل البوت','restarting the bot'),
+ 'maintenance_on':('تفعيل وضع الصيانة','enabling maintenance mode'),
+ 'maintenance_off':('إنهاء وضع الصيانة','ending maintenance mode'),
+ 'pause_on':('إيقاف البوت مؤقتًا','pausing the bot'), 'pause_off':('إنهاء الإيقاف المؤقت','unpausing the bot'),
+ 'lock_on':('قفل البوت','locking the bot'), 'lock_off':('فتح البوت','unlocking the bot'),
+ 'code_create':('إنشاء كود اشتراك','creating a subscription code'),
+ 'code_delete':('حذف كود اشتراك','deleting a subscription code'),
+}
+
+def notice_text(op, reason_ar, reason_en):
+    ar,en=LABELS[op]
+    return (f'تنبيه من Tools AI: سنبدأ {ar} بعد إرسال هذا التنبيه. السبب: {reason_ar or "إصلاحات روتينية"}.\n\n'
+            f'Tools AI notice: We will begin {en} after sending this notice. Reason: {reason_en or "Routine fixes"}.')
+
+def reply(data,status=200):return web.json_response(data,status=status,headers={'Cache-Control':'no-store'})
+
+class NoticeReceipts:
+    def __init__(self,db):self.db=db
+    @contextmanager
+    def query(self):
+        pg=bool(self.db.DATABASE_URL)
+        conn=self.db._pg_connect() if pg else sqlite3.connect(self.db.DB_PATH,timeout=5)
+        with closing(conn),conn,closing(conn.cursor()) as cur:
+            yield lambda sql,args=(): (cur.execute(sql.replace('?', '%s') if pg else sql,args),cur)[1]
+    def init(self):
+        with self.query() as q:
+            q('CREATE TABLE IF NOT EXISTS toolsai_notice_receipt_v2 (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires BIGINT NOT NULL)')
+            q('CREATE TABLE IF NOT EXISTS toolsai_notice_lease_v2 (slot INTEGER PRIMARY KEY, id TEXT NOT NULL, expires BIGINT NOT NULL)')
+    def reserve(self,ident,expires):
+        with self.query() as q:
+            # One operation across processes, including when a provider response is uncertain.
+            if q('SELECT 1 FROM toolsai_notice_receipt_v2 WHERE id=?',(ident,)).fetchone():return False
+            acquired=q('INSERT INTO toolsai_notice_lease_v2 VALUES (1,?,?) ON CONFLICT(slot) DO UPDATE SET id=excluded.id, expires=excluded.expires WHERE toolsai_notice_lease_v2.expires<?',(ident,expires,int(time.time()))).rowcount==1
+            if not acquired:return False
+            inserted=q("INSERT INTO toolsai_notice_receipt_v2 VALUES (?,'notifying',?) ON CONFLICT(id) DO NOTHING",(ident,expires)).rowcount==1
+            if not inserted:q('DELETE FROM toolsai_notice_lease_v2 WHERE slot=1 AND id=?',(ident,))
+            return inserted
+    def release(self,ident):
+        with self.query() as q:q('DELETE FROM toolsai_notice_lease_v2 WHERE slot=1 AND id=?',(ident,))
+    def advance(self,ident,old,new):
+        with self.query() as q:return q('UPDATE toolsai_notice_receipt_v2 SET state=? WHERE id=? AND state=? AND expires>=?',(new,ident,old,int(time.time()))).rowcount==1
+    def get(self,ident):
+        with self.query() as q:
+            row=q('SELECT state,expires FROM toolsai_notice_receipt_v2 WHERE id=?',(ident,)).fetchone()
+        if not row:return None
+        try:return (row['state'],row['expires'])
+        except (IndexError,TypeError):return tuple(row)
+    def purge(self):
+        with self.query() as q:q('DELETE FROM toolsai_notice_receipt_v2 WHERE expires<?',(int(time.time())-86400,))
+
+class PanelOperations:
+    def __init__(self,db,bot,*,enabled,remote,restart,gate_secret,remote_ready=None,sleep=asyncio.sleep):
+        self.db,self.bot=db,bot
+        self.enabled,self.remote,self.restart,self.gate_secret=enabled,remote,restart,gate_secret
+        self.sleep=sleep;self.remote_ready=remote_ready;self.groups=PanelGroups(bot,db.has_active_group)
+        self.store=NoticeReceipts(db);self.drafts={};self.jobs={};self.running=set()
+
+    def private_signature(self, users, groups):
+        return hashlib.sha256(json.dumps([users,groups],separators=(',',':')).encode()).hexdigest()
+
+    async def audience(self):
+        # Registered, non-deleted accounts, including users Telegram may reject. No silent exclusions.
+        with self.db._c() as c:
+            users=sorted({int(r['id']) for r in c.execute('''SELECT u.id FROM users u LEFT JOIN toolsai_user_controls s ON s.uid=u.id WHERE u.id>0 AND COALESCE(s.deleted,0)=0''').fetchall()})
+        potential = sorted({int(r['chat_id']) for r in self.db.list_chats(active_only=True) if int(r['chat_id'])<0 and r['gtype'] in ('group','supergroup')})
+        if len(users)+len(potential)>5000:raise ValueError('audience_requires_larger_batch')
+        if not potential:return users,[],0
+        sem=asyncio.Semaphore(8)
+        async def check(cid):
+            async with sem:
+                if not self.db.has_active_group(cid):raise ValueError('group_removed')
+                chat=await self.bot.get_chat(cid)
+                if chat.id != cid or chat.type not in ('group','supergroup'):raise ValueError('wrong_group_type')
+                member=await self.bot.get_chat_member(cid,me.id)
+                return cid if member.status in ('administrator','creator') else None
+        async def verify():
+            nonlocal me
+            me=await self.bot.get_me()
+            tasks=[asyncio.create_task(check(cid)) for cid in potential]
+            try:return await asyncio.gather(*tasks)
+            finally:
+                for t in tasks:
+                    if not t.done():t.cancel()
+                await asyncio.gather(*tasks,return_exceptions=True)
+        me=None
+        try: verified=await asyncio.wait_for(verify(),12)
+        except Exception as e:raise ValueError('group_authority_unverified') from e
+        groups=[cid for cid in verified if cid is not None]
+        return users,groups,len(potential)-len(groups)
+
+    def validate_target(self,op,fields):
+        if op=='code_delete':
+            with self.db._c() as c:
+                if not c.execute('SELECT 1 FROM codes WHERE code=?',(fields['code'].upper(),)).fetchone():raise ValueError('code_no_longer_exists')
+        if op=='bot_restart' and self.restart is None:raise ValueError('action_unavailable')
+
+    def prune(self):
+        now=int(time.time())
+        for d in (self.drafts,self.jobs):
+            for k in tuple(d):
+                if d[k]['expires']<now and k not in self.running:d.pop(k,None)
+        self.store.purge()
+
+    async def preview(self,body):
+        if not isinstance(body,dict) or not {'action'}<=set(body)<={'action','reason_ar','reason_en','fields'}:raise ValueError('invalid_review')
+        op=body['action']; fields=body.get('fields',{}); a=body.get('reason_ar',''); e=body.get('reason_en','')
+        if not isinstance(op,str) or op not in LABELS or not isinstance(fields,dict) or any(not isinstance(x,str) or len(x)>180 or '\n' in x or '\r' in x for x in (a,e)):
+            raise ValueError('invalid_review')
+        if op=='code_create':
+            if set(fields)!={'plan','seconds','uses'} or fields['plan'] not in ('plus','pro') or type(fields['seconds']) is not int or not 60<=fields['seconds']<=31536000 or type(fields['uses']) is not int or not 1<=fields['uses']<=100:raise ValueError('invalid_code')
+        elif op=='code_delete':
+            if set(fields)!={'code'} or not isinstance(fields['code'],str) or not re.fullmatch(r'[A-Za-z0-9-]{1,40}',fields['code']):raise ValueError('invalid_code')
+            fields={'code':fields['code'].upper()}
+        elif fields:raise ValueError('invalid_review')
+        self.validate_target(op,fields)
+        self.prune()
+        if len(self.drafts)>=50:raise ValueError('too_many_previews')
+        users,groups,excluded=await self.audience()
+        ident=secrets.token_hex(16); expire=int(time.time())+180
+        preview={'id':ident,'action':op,'label':LABELS[op][0],'fields':fields,'notice':notice_text(op,a.strip(),e.strip()),
+                 'users':len(users),'groups':len(groups),'groups_without_bot_admin':excluded,'notices_enabled':self.enabled(),
+                 'expires':expire}
+        self.drafts[ident]={'preview':preview,'audience':self.private_signature(users,groups),'expires':expire}
+        return preview
+
+    async def confirm(self, body):
+        if not self.enabled():return reply({'error':'maintenance_locked'},409)
+        if not isinstance(body,dict) or set(body)!={'id','review'} or not isinstance(body['id'],str):return reply({'error':'invalid_review'},400)
+        ident=body['id']; draft=self.drafts.get(ident)
+        if not draft or draft['expires']<time.time() or json.dumps(draft['preview'],sort_keys=True)!=json.dumps(body['review'],sort_keys=True):return reply({'error':'exact_review_required'},409)
+        if self.running:return reply({'error':'another_operation_in_progress'},409)
+        preview=draft['preview']; total=preview['users']+preview['groups']
+        if not total:return reply({'error':'no_eligible_recipients'},409)
+        self.validate_target(preview['action'],preview['fields'])
+        if self.running or not self.enabled():return reply({'error':'maintenance_locked_or_busy'},409)
+        timeout=int(time.time())+max(300,min(1800,total*3))
+        if not self.store.reserve(ident,timeout):return reply({'error':'another_operation_in_progress'},409)
+        job={'expires':timeout,'action':preview['action'],'accepted':0,'required':total,'state':'notifying'}
+        self.jobs[ident]=job; self.running.add(ident);self.drafts.pop(ident,None)
+        task=asyncio.create_task(self.run(ident,preview,draft['audience'])); job['task']=task
+        return reply({'id':ident,'state':'notifying'},202)
+
+    async def run(self,ident,preview,audience_hash):
+        job=self.jobs[ident];op=preview['action']; phase='notifying'
+        def end(new):
+            if self.store.advance(ident,phase,new):
+                job['state']=new
+                return
+            # A gate response can cross a timeout. Never report no action unless
+            # the receipt was actually closed before the gate could claim it.
+            current=self.store.get(ident)
+            if current and current[0]=='dispatching':
+                self.store.advance(ident,'dispatching','provider_outcome_unknown')
+                job['state']='provider_outcome_unknown'
+            elif current and current[0] in ('notifying','notices_accepted') and current[1]<time.time():
+                job['state']='interrupted_no_action'
+            else:job['state']='status_unconfirmed'
+        try:
+            try: users,groups,excluded=await self.audience()
+            except Exception: end('audience_unverified_no_action');return
+            if audience_hash!=self.private_signature(users,groups) or excluded!=preview['groups_without_bot_admin']:
+                end('audience_changed_no_action');return
+            try:self.validate_target(op,preview['fields'])
+            except ValueError: end('target_unavailable_no_action');return
+            if op in REMOTE and self.remote_ready is not None and not await self.remote_ready():
+                end('remote_unavailable_no_action');return
+            for cid in (*users,*groups):
+                if not self.enabled() or int(time.time())>job['expires']:
+                    end('notice_incomplete_no_action'); return
+                try:
+                    if cid<0:await asyncio.wait_for(self.groups.check(cid,'message'),8)
+                    elif not self.db.has_user(cid):raise ValueError('user_no_longer_registered')
+                    sent=await asyncio.wait_for(self.bot.send_message(cid,preview['notice'],disable_web_page_preview=True),12)
+                    if not getattr(sent,'message_id',None):raise RuntimeError('not_accepted')
+                except Exception:
+                    end('notice_incomplete_no_action');return
+                job['accepted']+=1
+                await self.sleep(0.06)  # Telegram pacing, not a user countdown or launch delay.
+            try: stable=await self.audience()
+            except Exception: end('audience_unverified_no_action');return
+            if not self.enabled() or stable!=(users,groups,preview['groups_without_bot_admin']):
+                end('audience_changed_no_action');return
+            try:self.validate_target(op,preview['fields'])
+            except ValueError: end('target_unavailable_no_action');return
+            if not self.store.advance(ident,'notifying','notices_accepted'):
+                end('notice_incomplete_no_action');return
+            phase='notices_accepted';job['state']=phase
+            if op in REMOTE:
+                # Gate atomically consumes the receipt. The provider may accept without completing.
+                result=await self.remote(op,ident)
+                prior=self.store.get(ident)
+                if prior and prior[0]=='dispatching':phase='dispatching'
+                end('provider_requested' if result=='accepted' and phase=='dispatching' else 'provider_rejected' if result=='rejected' and phase=='dispatching' else 'provider_outcome_unknown' if phase=='dispatching' else 'gate_refused_no_action')
+            else:
+                if not self.enabled():end('gate_refused_no_action');return
+                if not self.store.advance(ident,'notices_accepted','dispatching'):
+                    end('gate_refused_no_action');return
+                phase='dispatching'
+                details=await self.apply_local(op,preview['fields']);job['result']=details
+                end('applied' if op!='bot_restart' else 'provider_requested')
+        except Exception:
+            reported=self.store.get(ident)
+            if reported and reported[0]=='dispatching':phase='dispatching'
+            end('notice_incomplete_no_action' if phase=='notifying' else 'provider_outcome_unknown' if phase=='dispatching' else 'gate_refused_no_action')
+        finally:
+            try:
+                if job['state'] in ('applied','provider_rejected','notice_incomplete_no_action','audience_unverified_no_action','audience_changed_no_action','target_unavailable_no_action','gate_refused_no_action','interrupted_no_action','remote_unavailable_no_action'):
+                    self.store.release(ident)
+            finally:
+                self.running.discard(ident);job.pop('task',None)
+
+    async def apply_local(self,op,fields):
+        switches={'maintenance_on':('maint','1'),'maintenance_off':('maint','0'),'bot_stop':('stop','1'),'bot_start':('stop','0'),
+                  'pause_on':('pause','1'),'pause_off':('pause','0'),'lock_on':('lock','1'),'lock_off':('lock','0')}
+        if op in switches:
+            k,v=switches[op]; self.db.set_setting(k,v)
+            if self.db.get_setting(k)!=v:raise RuntimeError('not_verified')
+            return {'verified':True}
+        if op=='code_create':
+            out=self.db.make_codes(fields['plan'],0,1,max_uses=fields['uses'],secs=fields['seconds'])
+            code=out[0] if isinstance(out[0],str) else out[0]['code']
+            with self.db._c() as c:
+                verified=c.execute('SELECT 1 FROM codes WHERE code=? AND plan=? AND secs=? AND max_uses=?',(code,fields['plan'],fields['seconds'],fields['uses'])).fetchone()
+            if not verified:raise RuntimeError('not_verified')
+            return {'code':code,'link':f'https://t.me/tools_ai_pro_bot?start=g_{code}'}
+        if op=='code_delete':
+            deleted=self.db.delete_code(fields['code'])
+            with self.db._c() as c:
+                if c.execute('SELECT 1 FROM codes WHERE code=?',(fields['code'],)).fetchone():raise RuntimeError('not_verified')
+            return {'deleted':bool(deleted)}
+        if op=='bot_restart' and self.restart is not None:
+            self.restart(); return {'requested':True}
+        raise RuntimeError('unknown_operation')
+
+    async def gate(self,request):
+        want='Bearer '+self.gate_secret
+        if len(self.gate_secret)<32 or not hmac.compare_digest(want,request.headers.get('Authorization','')):
+            return reply({'allowed':False},401)
+        if not self.enabled():return reply({'allowed':False})
+        if request.content_length is None or request.content_length>1024:return reply({'allowed':False},400)
+        try:body=await request.json()
+        except (ValueError, web.HTTPException):return reply({'allowed':False},400)
+        if not isinstance(body,dict) or set(body)!={'id','action'} or not isinstance(body['id'],str):return reply({'allowed':False},400)
+        job=self.jobs.get(body['id']); action=body['action']
+        permitted=bool(job and isinstance(action,str) and action in REMOTE and action==job['action'] and job['accepted']==job['required'])
+        return reply({'allowed':permitted and self.enabled() and self.store.advance(body['id'],'notices_accepted','dispatching')})
+
+    async def cleanup(self,_app):
+        tasks=[x['task'] for x in self.jobs.values() if 'task' in x]
+        for t in tasks:t.cancel()
+        if tasks:await asyncio.gather(*tasks,return_exceptions=True)
+        self.jobs.clear();self.drafts.clear()
+
+    def register(self,app,guard):
+        self.store.init()
+        async def capabilities(_):return reply({'notices':'enabled' if self.enabled() else 'locked','no_countdown':True})
+        async def parse(request):
+            if request.content_length is None or request.content_length>8192:raise ValueError('invalid_review')
+            return await request.json()
+        async def preview(request):
+            try:return reply({'review':await self.preview(await parse(request))})
+            except ValueError as e:return reply({'error':e.args[0] if e.args and isinstance(e.args[0],str) else 'invalid_review'},400)
+        async def confirm(request):
+            try:return await self.confirm(await parse(request))
+            except ValueError:return reply({'error':'could_not_verify_audience'},409)
+        async def status(request):
+            ident=request.match_info['id']; record=self.store.get(ident)
+            if not record:return reply({'error':'operation_not_found'},404)
+            job=self.jobs.get(ident)
+            if not job:
+                shown='provider_outcome_unknown' if record[0]=='dispatching' else ('interrupted_no_action' if record[1]<time.time() else 'status_unconfirmed') if record[0] in ('notifying','notices_accepted') else record[0]
+                return reply({'state':shown})
+            return reply({k:v for k,v in job.items() if k in ('state','action','accepted','required','result')})
+        p='/api/panel-v2/operations'
+        app.router.add_get(p+'/capabilities',guard(capabilities))
+        app.router.add_post(p+'/preview',guard(preview))
+        app.router.add_post(p+'/confirm',guard(confirm))
+        app.router.add_get(p+'/status/{id}',guard(status))
+        app.router.add_post(p+'/gate',self.gate)
+        app.on_cleanup.append(self.cleanup)
